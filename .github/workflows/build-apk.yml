@@ -1,0 +1,178 @@
+name: Сборка Android APK
+
+on:
+  push:
+    paths:
+      - ".github/workflows/build-apk.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Загрузка репозитория
+        uses: actions/checkout@v4
+
+      - name: Установка Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Установка Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Установка Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Подготовка веб-файлов и иконок
+        run: |
+          pip install pillow
+          python - <<'EOF'
+          import json, os, re, shutil
+          from PIL import Image, ImageDraw
+
+          os.makedirs("www", exist_ok=True)
+          for fname in ("index.html", "bells.js", "schedule.json", "icon.svg", "icon-192.png", "icon-512.png", "manifest.json"):
+              if os.path.exists(fname):
+                  shutil.copy2(fname, os.path.join("www", fname))
+
+          # Прокси для живого обновления schedule.json внутри APK с офлайн-кэшем
+          proxy_script = """<script>
+          (function () {
+            var REMOTE = 'https://iluha772.github.io/starosta-2zu25/schedule.json';
+            var CACHE_KEY = '__apk_schedule_cache__';
+            var origFetch = window.fetch.bind(window);
+            window.fetch = function (input, init) {
+              var url = typeof input === 'string' ? input : (input && input.url) || '';
+              if (/schedule\\.json(\\?|$)/i.test(url) && url.indexOf('iluha772.github.io') === -1) {
+                var q = url.indexOf('?') !== -1 ? url.slice(url.indexOf('?')) : ('?t=' + Date.now());
+                return origFetch(REMOTE + q, { cache: 'no-store' })
+                  .then(function (res) {
+                    if (!res.ok) throw new Error('HTTP ' + res.status);
+                    return res.clone().text().then(function (txt) {
+                      try { localStorage.setItem(CACHE_KEY, txt); } catch (e) {}
+                      return res;
+                    });
+                  })
+                  .catch(function () {
+                    try {
+                      var cached = localStorage.getItem(CACHE_KEY);
+                      if (cached) {
+                        return new Response(cached, {
+                          status: 200,
+                          headers: { 'Content-Type': 'application/json; charset=utf-8' }
+                        });
+                      }
+                    } catch (e) {}
+                    return origFetch(input, init);
+                  });
+              }
+              return origFetch(input, init);
+            };
+          })();
+          </script>"""
+
+          index_path = os.path.join("www", "index.html")
+          with open(index_path, "r", encoding="utf-8") as f:
+              html = f.read()
+
+          if re.search(r"<head[^>]*>", html, flags=re.IGNORECASE):
+              html = re.sub(r"(<head[^>]*>)", lambda m: m.group(1) + "\n" + proxy_script, html, count=1, flags=re.IGNORECASE)
+          else:
+              html = proxy_script + "\n" + html
+
+          with open(index_path, "w", encoding="utf-8") as f:
+              f.write(html)
+
+          # Генерация иконок и заставки Android (1024x1024 и 2732x2732)
+          os.makedirs("assets", exist_ok=True)
+          BG = (79, 70, 229, 255)
+          DARK_BG = (15, 23, 42, 255)
+
+          def draw_logo(canvas, cx, cy, size, fill_bg):
+              d = ImageDraw.Draw(canvas)
+              s = size / 1024.0
+              ox = cx - size / 2.0
+              oy = cy - size / 2.0
+              def rect(x1, y1, x2, y2):
+                  return [ox + x1 * s, oy + y1 * s, ox + x2 * s, oy + y2 * s]
+              d.rounded_rectangle(rect(232, 192, 792, 832), radius=int(72 * s), outline="white", width=max(4, int(52 * s)))
+              d.rounded_rectangle(rect(392, 128, 632, 240), radius=int(36 * s), fill=fill_bg, outline="white", width=max(4, int(48 * s)))
+              pts = [(ox + 376 * s, oy + 536 * s), (ox + 468 * s, oy + 628 * s), (ox + 656 * s, oy + 432 * s)]
+              w = max(4, int(60 * s))
+              d.line(pts, fill="white", width=w, joint="curve")
+              r = w / 2.0
+              for x, y in pts:
+                  d.ellipse([x - r, y - r, x + r, y + r], fill="white")
+
+          icon_only = Image.new("RGBA", (1024, 1024), BG)
+          draw_logo(icon_only, 512, 512, 920, BG)
+          icon_only.save("assets/icon-only.png", "PNG")
+
+          icon_fg = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
+          draw_logo(icon_fg, 512, 512, 620, BG)
+          icon_fg.save("assets/icon-foreground.png", "PNG")
+
+          icon_bg = Image.new("RGBA", (1024, 1024), BG)
+          icon_bg.save("assets/icon-background.png", "PNG")
+
+          for name, bg_col in (("splash.png", DARK_BG), ("splash-dark.png", DARK_BG)):
+              sp = Image.new("RGBA", (2732, 2732), bg_col)
+              d = ImageDraw.Draw(sp)
+              d.rounded_rectangle([1066, 1066, 1666, 1666], radius=140, fill=BG)
+              draw_logo(sp, 1366, 1366, 540, BG)
+              sp.save(os.path.join("assets", name), "PNG")
+
+          with open("package.json", "w", encoding="utf-8") as f:
+              json.dump({"name": "starosta-2zu25", "version": "1.0.0", "private": True}, f, indent=2)
+
+          with open("capacitor.config.json", "w", encoding="utf-8") as f:
+              json.dump({
+                  "appId": "ru.starosta.zu25",
+                  "appName": "Староста 2ЗУ25",
+                  "webDir": "www",
+                  "android": {
+                      "adjustMarginsForEdgeToEdge": "force"
+                  }
+              }, f, ensure_ascii=False, indent=2)
+          EOF
+
+      - name: Инициализация Capacitor и генерация ресурсов
+        run: |
+          npm install --no-audit --no-fund @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capacitor/assets
+          npx cap add android
+          npx capacitor-assets generate --android
+          npx cap sync android
+
+      - name: Сборка APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Публикация APK в Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk Starosta-2ZU25.apk
+          if gh release view app-latest >/dev/null 2>&1; then
+            gh release upload app-latest Starosta-2ZU25.apk --clobber
+          else
+            gh release create app-latest Starosta-2ZU25.apk \
+              --title "Староста 2ЗУ25 (Android APK)" \
+              --notes "Отдельное Android-приложение журнала группы 2ЗУ25. Расписание пар подгружается автоматически."
+          fi
+
+      - name: Сохранение копии APK в артефактах
+        uses: actions/upload-artifact@v4
+        with:
+          name: Starosta-2ZU25-APK
+          path: Starosta-2ZU25.apk
